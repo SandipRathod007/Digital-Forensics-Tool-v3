@@ -57,6 +57,58 @@ FONT_TITLE = ("Segoe UI", 15, "bold")
 FONT_LABEL = ("Segoe UI", 9)
 FONT_BADGE = ("Segoe UI", 8, "bold")
 
+FILE_WATCH_INTERVAL = 5.0
+FILE_WATCH_MAX_DEPTH = 2
+FILE_WATCH_MAX_FILES = 2000
+FILE_WATCH_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+
+MODULE_KEYWORD_MAP = (
+    ("OS, Hardware", "os_info"),
+    ("Processes, Persistence", "process_startup"),
+    ("Event Log", "event_logs"),
+    ("File Integrity", "file_metadata"),
+    ("OS", "os_info"),
+    ("Network", "os_info"),
+    ("Processes", "process_startup"),
+    ("Persistence", "process_startup"),
+    ("Metadata", "file_metadata"),
+    ("File", "file_metadata"),
+)
+
+
+def _match_module_card(line_stripped):
+    """Return the module card key matching a '[>] Running module' line, or None."""
+    for kw, card_key in MODULE_KEYWORD_MAP:
+        if kw in line_stripped:
+            return card_key
+    return None
+
+
+def _advance_triage_card_state(line_stripped, current_module, set_running, set_done, set_error):
+    """Update only the currently running module card based on one stdout line.
+
+    Returns the updated *current_module* key (None once a module completes).
+    """
+    if "[>]" in line_stripped:
+        matched = _match_module_card(line_stripped)
+        if matched:
+            set_running(matched)
+            return matched
+        return current_module
+
+    if current_module and "Status:" in line_stripped and "Indicators:" in line_stripped:
+        lower = line_stripped.lower()
+        if "status: success" in lower or "[v]" in line_stripped:
+            set_done(current_module, True, "Success")
+        elif "status: error" in lower or "status: unavailable" in lower:
+            set_error(current_module, "Error")
+        else:
+            set_done(current_module, False, "Limited Access")
+        return None
+
+    return current_module
+
+
 # ============================================================
 # PRIVILEGE DETECTION
 # ============================================================
@@ -568,22 +620,13 @@ class ForensicGUI(tk.Tk):
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 cwd=BASE_DIR,
             )
 
-            # Map module keywords to card keys for status updates
-            module_keywords = {
-                "OS": "os_info",
-                "Network": "os_info",
-                "Processes": "process_startup",
-                "Persistence": "process_startup",
-                "Event Log": "event_logs",
-                "File": "file_metadata",
-                "Metadata": "file_metadata",
-            }
-            active_modules = set()
+            current_module = None
 
             for line in self._process.stdout:
                 line_stripped = line.rstrip()
@@ -592,10 +635,15 @@ class ForensicGUI(tk.Tk):
 
                 # Determine console tag
                 tag = None
-                if line_stripped.startswith("[+]") or "completed" in line_stripped.lower() or "OK" in line_stripped:
+                if (
+                    line_stripped.startswith("[+]")
+                    or "[v]" in line_stripped
+                    or "completed" in line_stripped.lower()
+                    or "OK" in line_stripped
+                ):
                     tag = "ok"
                 elif "[!]" in line_stripped or "error" in line_stripped.lower():
-                    tag = "error"
+                    tag = "warn" if "limited_access" in line_stripped.lower() else "error"
                 elif "[>]" in line_stripped:
                     tag = "info"
                 elif line_stripped.startswith("=") or line_stripped.startswith("-"):
@@ -605,24 +653,14 @@ class ForensicGUI(tk.Tk):
 
                 self._log(line_stripped, tag)
 
-                # Update module cards based on output content
-                for kw, card_key in module_keywords.items():
-                    if kw in line_stripped and card_key not in active_modules:
-                        if "[>]" in line_stripped:
-                            self._set_card_running(card_key)
-                            active_modules.add(card_key)
-                        elif "[v]" in line_stripped or "success" in line_stripped.lower():
-                            self._set_card_done(card_key, ok=True, label="Success")
-                        elif "[!]" in line_stripped or "limited" in line_stripped.lower():
-                            self._set_card_done(card_key, ok=False, label="Limited Access")
-
-                # Detect module completion lines like "[v] Status: success | Indicators: N"
-                if "Status:" in line_stripped and "Indicators:" in line_stripped:
-                    for kw, card_key in module_keywords.items():
-                        if card_key in active_modules:
-                            ok = "success" in line_stripped.lower()
-                            lbl = "Success" if ok else "Limited Access"
-                            self._set_card_done(card_key, ok=ok, label=lbl)
+                # Update ONLY the currently running module card
+                current_module = _advance_triage_card_state(
+                    line_stripped=line_stripped,
+                    current_module=current_module,
+                    set_running=self._set_card_running,
+                    set_done=lambda k, ok, lbl: self._set_card_done(k, ok=ok, label=lbl),
+                    set_error=self._set_card_error,
+                )
 
             self._process.wait()
             ret = self._process.returncode
@@ -764,7 +802,7 @@ class ForensicGUI(tk.Tk):
 
         self._live_status_lbl = tk.Label(
             ctrl_inner,
-            text="⚫  Stopped — Poll interval: 2s",
+            text=f"⚫  Stopped — Poll interval: {int(FILE_WATCH_INTERVAL)}s (Files) / 2s (USB & Logs)",
             font=FONT_LABEL,
             fg=COLORS["text2"],
             bg=COLORS["card"],
@@ -815,7 +853,10 @@ class ForensicGUI(tk.Tk):
         self._live_feed.tag_config("info",  foreground="#58A6FF")
         self._live_feed.tag_config("dim",   foreground="#484F58")
 
-        self._live_log("Live Monitor ready. Click 'Start Live Monitor' to begin 2s polling.", "info")
+        self._live_log(
+            f"Live Monitor ready. Click 'Start Live Monitor' to begin polling ({int(FILE_WATCH_INTERVAL)}s file / 2s USB & logs).",
+            "info",
+        )
 
     def _live_log(self, text, tag=None):
         def _do():
@@ -856,7 +897,10 @@ class ForensicGUI(tk.Tk):
             bg=COLORS["danger"],
             activebackground="#c0392b",
         )
-        self._live_status_lbl.config(text="🟢  Monitoring active (2s poll)", fg=COLORS["success"])
+        self._live_status_lbl.config(
+            text=f"🟢  Monitoring active ({int(FILE_WATCH_INTERVAL)}s file / 2s USB & logs)",
+            fg=COLORS["success"],
+        )
         self._live_log("--- Live Monitor STARTED (File, USB, Event Logs) ---", "info")
 
         self._live_threads = [
@@ -877,29 +921,56 @@ class ForensicGUI(tk.Tk):
             bg=COLORS["btn_primary"],
             activebackground=COLORS["btn_hover"],
         )
-        self._live_status_lbl.config(text="⚫  Stopped — Poll interval: 2s", fg=COLORS["text2"])
+        self._live_status_lbl.config(
+            text=f"⚫  Stopped — Poll interval: {int(FILE_WATCH_INTERVAL)}s (Files) / 2s (USB & Logs)",
+            fg=COLORS["text2"],
+        )
         self._live_log("--- Live Monitor STOPPED ---", "dim")
 
     @staticmethod
-    def _snapshot_files(watch_dirs):
+    def _snapshot_files(
+        watch_dirs,
+        max_depth: int = FILE_WATCH_MAX_DEPTH,
+        max_files: int = FILE_WATCH_MAX_FILES,
+    ):
+        """Lightweight, depth-bounded file snapshot using ``os.scandir``."""
         snap = {}
+
+        def _scan(dir_path: str, depth: int):
+            if len(snap) >= max_files:
+                return
+            try:
+                with os.scandir(dir_path) as it:
+                    for entry in it:
+                        if len(snap) >= max_files:
+                            return
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                snap[entry.path] = entry.stat(follow_symlinks=False).st_mtime
+                            elif (
+                                depth < max_depth
+                                and entry.is_dir(follow_symlinks=False)
+                                and entry.name not in FILE_WATCH_SKIP_DIRS
+                            ):
+                                _scan(entry.path, depth + 1)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
         for base in watch_dirs:
-            if not os.path.isdir(base):
-                continue
-            for root, _dirs, files in os.walk(base):
-                for name in files:
-                    path = os.path.join(root, name)
-                    try:
-                        snap[path] = os.stat(path).st_mtime
-                    except OSError:
-                        pass
+            if os.path.isdir(base):
+                _scan(base, 0)
         return snap
 
     def _file_watcher_loop(self):
         watch_dirs = [os.path.expanduser(d) for d in ("~/Downloads", "~/Desktop", "~/Documents")]
         prev = self._snapshot_files(watch_dirs)
-        self._live_log(f"[FILE WATCHER] Baseline established ({len(prev)} files across 3 folders).", "dim")
-        while not self._live_stop_event.wait(2.0):
+        self._live_log(
+            f"[FILE WATCHER] Baseline established ({len(prev)} files, max depth {FILE_WATCH_MAX_DEPTH}, {int(FILE_WATCH_INTERVAL)}s poll).",
+            "dim",
+        )
+        while not self._live_stop_event.wait(FILE_WATCH_INTERVAL):
             curr = self._snapshot_files(watch_dirs)
             prev_keys = set(prev.keys())
             curr_keys = set(curr.keys())

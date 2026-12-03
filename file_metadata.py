@@ -13,7 +13,7 @@ Description:
       - Known dangerous file extensions
 
 Dependencies: Python 3.6+ standard library ONLY
-              (datetime, hashlib, json, os, stat, platform)
+              (datetime, hashlib, json, os, stat, platform, subprocess)
 
 Usage:
     from file_metadata import collect_artifacts
@@ -33,6 +33,7 @@ import json
 import os
 import stat
 import platform
+import subprocess
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +56,14 @@ HASH_CHUNK_SIZE: int = 65536
 DANGEROUS_EXTENSIONS: set = {".exe", ".ps1", ".bat", ".vbs", ".cmd",
                                ".scr", ".hta", ".jar"}
 
+# Extensions that represent Windows PE binaries (for magic-byte validation)
+PE_EXTENSIONS: set = {".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl",
+                      ".drv", ".efi", ".pyd", ".mui", ".tsp", ".acm", ".ax"}
+
+# Extensions that undergo Windows Authenticode signature verification
+AUTHENTICODE_EXTENSIONS: set = {".exe", ".dll", ".sys", ".scr", ".msi",
+                                ".ps1", ".vbs", ".bat", ".cmd", ".hta"}
+
 # Known harmless decoy extensions used in double-extension masquerade detection
 DECOY_EXTENSIONS: set = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
@@ -68,11 +77,53 @@ DECOY_EXTENSIONS: set = {
 RECENT_EXEC_EXTENSIONS: set = {".exe", ".ps1", ".bat", ".vbs", ".cmd",
                                  ".scr", ".jar", ".hta"}
 
+# Normalized path fragments indicating high-risk staging / persistence locations
+SUSPICIOUS_LOCATION_FRAGMENTS: tuple = (
+    "/temp/",
+    "/tmp/",
+    "/var/tmp/",
+    "/appdata/local/temp/",
+    "/users/public/",
+    "/startup/",
+    "/.config/autostart/",
+    "/dev/shm/",
+)
+
+# Windows OS / system binary names that should not reside unsigned in user dirs
+SYSTEM_MASQUERADE_NAMES: set = {
+    "svchost.exe", "csrss.exe", "lsass.exe", "smss.exe", "wininit.exe",
+    "winlogon.exe", "services.exe", "spoolsv.exe", "explorer.exe", "cmd.exe",
+    "powershell.exe", "conhost.exe", "dllhost.exe", "rundll32.exe",
+    "regsvr32.exe", "mshta.exe", "wscript.exe", "cscript.exe",
+    "taskhostw.exe", "taskhost.exe", "dwm.exe", "alg.exe",
+    "certutil.exe", "bitsadmin.exe",
+}
+
+# Well-known vendor/browser binaries commonly impersonated by malware
+KNOWN_SIGNED_APP_NAMES: set = {
+    "tor.exe", "firefox.exe", "chrome.exe", "msedge.exe", "brave.exe",
+    "opera.exe", "putty.exe", "winscp.exe", "notepad++.exe", "7z.exe",
+    "python.exe", "code.exe", "git.exe",
+}
+
+# Common typo-squatting binary names
+TYPOSQUAT_NAMES: set = {
+    "scvhost.exe", "svchosts.exe", "csrss32.exe", "lssas.exe", "lsass32.exe",
+    "iexplore32.exe", "rundl132.exe", "taskhost32.exe", "powershel.exe",
+    "explorer32.exe", "torr.exe", "t0r.exe",
+}
+
 # Seconds in 24 hours (used by recent-exec check)
 SECONDS_24H: int = 3600 * 24
 
 # Timestomping tolerance: flag only if mtime < ctime by more than this many s
 TIMESTOMP_TOLERANCE_SECS: int = 60
+
+# Subprocess timeout for PowerShell Authenticode checks (seconds)
+AUTHENTICODE_TIMEOUT_SECS: int = 8
+
+# Severity ranking for file-level verdict calculation
+_SEVERITY_RANK: dict = {"NONE": 0, "INFO": 1, "SUSPICIOUS": 2, "HIGH_RISK": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +262,284 @@ def _has_double_extension(file_name: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Helper: suspicious location check (Temp / Public / Startup)
+# ---------------------------------------------------------------------------
+
+def _is_suspicious_location(full_path: str) -> bool:
+    """Return True if *full_path* resides in a high-risk staging/persistence
+    location such as Temp, Users\\Public, or Startup.
+    """
+    norm_path = full_path.replace("\\", "/").lower()
+    return any(frag in norm_path for frag in SUSPICIOUS_LOCATION_FRAGMENTS)
+
+
+# ---------------------------------------------------------------------------
+# Helper: magic-byte header inspection
+# ---------------------------------------------------------------------------
+
+def _detect_magic_type(header: bytes, fh=None) -> tuple:
+    """Inspect leading bytes (and PE e_lfanew if applicable) of a file.
+
+    Returns:
+        (magic_type: str, is_mz: bool, is_pe: bool, is_elf: bool, is_mz_binary: bool)
+    """
+    if not header:
+        return "EMPTY", False, False, False, False
+
+    is_mz = header.startswith(b"MZ")
+    is_pe = False
+    is_elf = header.startswith(b"\x7fELF")
+
+    if is_mz and len(header) >= 64:
+        e_lfanew = int.from_bytes(header[60:64], "little")
+        if 0 < e_lfanew <= len(header) - 4:
+            if header[e_lfanew:e_lfanew + 4] == b"PE\x00\x00":
+                is_pe = True
+        elif 0 < e_lfanew < 65536 and fh is not None:
+            try:
+                fh.seek(e_lfanew)
+                if fh.read(4) == b"PE\x00\x00":
+                    is_pe = True
+            except OSError:
+                pass
+
+    is_mz_binary = is_pe or (
+        is_mz and (
+            header.startswith(b"MZ\x90\x00")
+            or b"This program cannot be run in DOS mode" in header
+            or b"\x00" in header[:64]
+        )
+    )
+
+    if is_pe:
+        magic_type = "PE/MZ"
+    elif is_mz:
+        magic_type = "MZ"
+    elif is_elf:
+        magic_type = "ELF"
+    elif header.startswith(b"%PDF-"):
+        magic_type = "PDF"
+    elif header.startswith(b"PK\x03\x04"):
+        magic_type = "ZIP/OOXML"
+    elif header.startswith(b"\x89PNG\r\n\x1a\n"):
+        magic_type = "PNG"
+    elif header.startswith(b"\xff\xd8\xff"):
+        magic_type = "JPEG"
+    elif header.startswith((b"GIF87a", b"GIF89a")):
+        magic_type = "GIF"
+    elif header.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        magic_type = "OLE/MSI"
+    elif header.startswith(b"#!"):
+        magic_type = "SCRIPT"
+    else:
+        magic_type = "UNKNOWN"
+
+    return magic_type, is_mz, is_pe, is_elf, is_mz_binary
+
+
+def _inspect_magic_bytes(full_path: str, extension: str) -> dict:
+    """Read file header bytes (read-only) and detect magic-byte mismatches.
+
+    Detects:
+      - MZ/PE or ELF executable headers disguised under non-executable extensions
+      - Windows PE extensions (.exe/.dll/.sys/.scr) whose header is not MZ/PE
+    """
+    ext = extension.lower()
+    try:
+        with open(full_path, "rb") as fh:
+            header = fh.read(4096)
+            magic_type, is_mz, is_pe, is_elf, is_mz_binary = _detect_magic_type(header, fh)
+    except OSError as exc:
+        return {
+            "magic_type": "READ_ERROR",
+            "is_mz": False,
+            "is_pe": False,
+            "is_elf": False,
+            "mismatch_reason": "",
+            "error": str(exc),
+        }
+
+    # For non-text decoy extensions (e.g. .pdf, .jpg, .docx, .zip), any leading
+    # "MZ" header is immediately anomalous because those formats have distinct headers.
+    non_text_decoy = ext in (DECOY_EXTENSIONS - {".txt", ".csv"})
+    disguised_mz = (is_mz_binary or (is_mz and non_text_decoy))
+
+    mismatch_reason = ""
+    if disguised_mz and ext not in PE_EXTENSIONS:
+        mismatch_reason = (
+            f"MZ/PE executable header disguised under "
+            f"'{ext or 'no-extension'}' file"
+        )
+    elif is_elf and ext not in {"", ".so", ".bin", ".elf", ".out"} and (ext in DECOY_EXTENSIONS or ext in PE_EXTENSIONS):
+        mismatch_reason = f"ELF executable header disguised under '{ext}' file"
+    elif ext in {".exe", ".dll", ".sys", ".scr"} and magic_type != "EMPTY" and not is_mz:
+        mismatch_reason = f"Expected MZ/PE header for '{ext}', detected {magic_type}"
+
+    return {
+        "magic_type": magic_type,
+        "is_mz": is_mz,
+        "is_pe": is_pe,
+        "is_elf": is_elf,
+        "is_mz_binary": disguised_mz,
+        "mismatch_reason": mismatch_reason,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helper: Windows Authenticode signature verification
+# ---------------------------------------------------------------------------
+
+def _verify_authenticode_signature(full_path: str, is_windows: bool = None) -> dict:
+    """Verify a file's Windows Authenticode digital signature via PowerShell.
+
+    Uses ``Get-AuthenticodeSignature`` with an explicit timeout and environment
+    variable path passing (avoiding shell injection or quoting issues).
+
+    Returns a dict:
+        checked        : bool
+        status         : str ("Valid", "NotSigned", "HashMismatch", "NotTrusted",
+                              "UnknownError", "NotApplicable", "Timeout", "Unavailable")
+        valid          : bool (True ONLY when status == "Valid" and signer is present)
+        signer         : str (certificate Subject)
+        issuer         : str (certificate Issuer)
+        thumbprint     : str
+        status_message : str
+    """
+    if is_windows is None:
+        is_windows = (platform.system() == "Windows")
+
+    if not is_windows:
+        return {
+            "checked": False,
+            "status": "NotApplicable",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": "Authenticode verification is Windows-only",
+        }
+
+    ps_script = (
+        "& { "
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:DFIR_TARGET_PATH; "
+        "$cert = $sig.SignerCertificate; "
+        "[PSCustomObject]@{ "
+        "Status = [string]$sig.Status; "
+        "StatusMessage = [string]$sig.StatusMessage; "
+        "Subject = if ($cert) { [string]$cert.Subject } else { '' }; "
+        "Issuer = if ($cert) { [string]$cert.Issuer } else { '' }; "
+        "Thumbprint = if ($cert) { [string]$cert.Thumbprint } else { '' } "
+        "} | ConvertTo-Json -Compress "
+        "}"
+    )
+
+    env = os.environ.copy()
+    env["DFIR_TARGET_PATH"] = full_path
+
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-Command", ps_script,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=AUTHENTICODE_TIMEOUT_SECS,
+            env=env,
+        )
+    except FileNotFoundError:
+        return {
+            "checked": False,
+            "status": "Unavailable",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": "powershell.exe not found",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "checked": False,
+            "status": "Timeout",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": f"Get-AuthenticodeSignature timed out after {AUTHENTICODE_TIMEOUT_SECS}s",
+        }
+    except OSError as exc:
+        return {
+            "checked": False,
+            "status": "Unavailable",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": f"OS error running PowerShell: {exc}",
+        }
+
+    raw_out = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw_out:
+        return {
+            "checked": False,
+            "status": "UnknownError",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": (proc.stderr or "Empty PowerShell output").strip()[:200],
+        }
+
+    try:
+        parsed = json.loads(raw_out)
+    except ValueError as exc:
+        return {
+            "checked": False,
+            "status": "UnknownError",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": f"JSON parse error: {exc}",
+        }
+
+    if isinstance(parsed, list) and parsed:
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    status = str(parsed.get("Status") or "UnknownError").strip()
+    signer = str(parsed.get("Subject") or "").strip()
+    issuer = str(parsed.get("Issuer") or "").strip()
+    thumbprint = str(parsed.get("Thumbprint") or "").strip()
+    status_message = str(parsed.get("StatusMessage") or "").strip()
+    valid = (status == "Valid" and bool(signer))
+
+    return {
+        "checked": True,
+        "status": status,
+        "valid": valid,
+        "signer": signer,
+        "issuer": issuer,
+        "thumbprint": thumbprint,
+        "status_message": status_message,
+    }
+
+
+def _bump_severity(current: str, candidate: str) -> str:
+    """Return the higher of two severity levels."""
+    if _SEVERITY_RANK.get(candidate, 0) > _SEVERITY_RANK.get(current, 0):
+        return candidate
+    return current
+
+
+# ---------------------------------------------------------------------------
 # Core: collect per-file metadata and apply flag logic
 # ---------------------------------------------------------------------------
 
@@ -221,7 +550,7 @@ def _process_file(entry,
     """Build the metadata dict for a single file *entry*.
 
     Args:
-        entry:                 os.DirEntry object for the file.
+        entry:                 os.DirEntry (or compatible) object for the file.
         now_epoch:             Current time as POSIX epoch (float).
         is_windows:            True when running on Windows.
         suspicious_indicators: Shared list to which HIGH_RISK / SUSPICIOUS
@@ -254,6 +583,17 @@ def _process_file(entry,
             "modified": "N/A",
             "accessed": "N/A",
             "sha256": "Error: stat failed",
+            "magic_type": "N/A",
+            "signature": {
+                "checked": False,
+                "status": "NotApplicable",
+                "valid": False,
+                "signer": "",
+                "issuer": "",
+                "thumbprint": "",
+                "status_message": "stat failed",
+            },
+            "highest_severity": "INFO",
             "flags": ["STAT_ERROR: Could not read file metadata"],
         }
 
@@ -265,14 +605,51 @@ def _process_file(entry,
     # ------------------------------------------------------------------ hash
     sha256_digest: str = _sha256(full_path)
 
+    # ------------------------------------------------- magic bytes & signature
+    magic_info: dict = _inspect_magic_bytes(full_path, extension)
+    is_exec_candidate: bool = (
+        extension in DANGEROUS_EXTENSIONS
+        or extension in AUTHENTICODE_EXTENSIONS
+        or magic_info.get("is_pe", False)
+        or magic_info.get("is_mz_binary", False)
+    )
+
+    if is_exec_candidate:
+        sig_info: dict = _verify_authenticode_signature(full_path, is_windows=is_windows)
+    else:
+        sig_info = {
+            "checked": False,
+            "status": "NotApplicable",
+            "valid": False,
+            "signer": "",
+            "issuer": "",
+            "thumbprint": "",
+            "status_message": "Non-executable file type",
+        }
+
+    sig_valid: bool = bool(sig_info.get("valid", False))
+    sig_status: str = sig_info.get("status", "NotApplicable")
+    sig_tampered: bool = (sig_status == "HashMismatch")
+    sig_explicit_invalid: bool = sig_status in (
+        "NotSigned", "HashMismatch", "NotTrusted", "UnknownError"
+    )
+
     # ------------------------------------------------------------------ flags
     flags: list = []
+    highest_severity: str = "NONE"
     current_time: str = _now_str()
+    lower_name: str = file_name.lower()
+
+    has_double_ext: bool = _has_double_extension(file_name)
+    has_timestomp: bool = is_windows and (mtime < ctime - TIMESTOMP_TOLERANCE_SECS)
+    has_magic_mismatch: bool = bool(magic_info.get("mismatch_reason"))
+    in_suspicious_loc: bool = _is_suspicious_location(full_path)
+    is_recent: bool = (0 <= (now_epoch - mtime) <= SECONDS_24H)
 
     # --- Flag 1: Double-extension masquerade (HIGH_RISK) -------------------
-    if _has_double_extension(file_name):
-        flag_text = f"MASQUERADE: Double Extension ({file_name})"
-        flags.append(flag_text)
+    if has_double_ext:
+        flags.append(f"MASQUERADE: Double Extension ({file_name})")
+        highest_severity = _bump_severity(highest_severity, "HIGH_RISK")
         suspicious_indicators.append({
             "severity": "HIGH_RISK",
             "indicator": "Double Extension Masquerade Detected",
@@ -284,15 +661,25 @@ def _process_file(entry,
             "timestamp": current_time,
         })
 
-    # --- Flag 2: Timestomping – Windows only (HIGH_RISK) -------------------
-    # On Windows st_ctime is the true file creation time, so a modified time
-    # that is earlier than the creation time (minus tolerance) is a strong
-    # signal of deliberate timestamp manipulation (timestomping).
-    # On Linux/Mac, st_ctime is the inode-change time and can legitimately
-    # precede st_mtime, so this check is intentionally skipped on those OSes.
-    if is_windows and (mtime < ctime - TIMESTOMP_TOLERANCE_SECS):
-        flag_text = "TIMESTOMPING: Modified before Created"
-        flags.append(flag_text)
+    # --- Flag 2: Magic-byte header mismatch (HIGH_RISK) --------------------
+    if has_magic_mismatch:
+        mismatch_reason = magic_info["mismatch_reason"]
+        flags.append(f"MAGIC_MISMATCH: {mismatch_reason}")
+        highest_severity = _bump_severity(highest_severity, "HIGH_RISK")
+        suspicious_indicators.append({
+            "severity": "HIGH_RISK",
+            "indicator": "Magic-Byte Header Mismatch Detected",
+            "details": (
+                f"File: {full_path} | {mismatch_reason} | "
+                f"Size: {size_human} | Modified: {modified_str}"
+            ),
+            "timestamp": current_time,
+        })
+
+    # --- Flag 3: Timestomping – Windows only (HIGH_RISK) -------------------
+    if has_timestomp:
+        flags.append("TIMESTOMPING: Modified before Created")
+        highest_severity = _bump_severity(highest_severity, "HIGH_RISK")
         suspicious_indicators.append({
             "severity": "HIGH_RISK",
             "indicator": "Timestamp Manipulation (Timestomping) Detected",
@@ -304,31 +691,117 @@ def _process_file(entry,
             "timestamp": current_time,
         })
 
-    # --- Flag 3: Recently modified executable / script (SUSPICIOUS) --------
-    # Flag any executable or script that was last modified within the past
-    # 24 hours.  age_seconds >= 0 guards against system clock skew where
-    # mtime could appear to be slightly in the future.
-    if extension in RECENT_EXEC_EXTENSIONS:
-        age_seconds = now_epoch - mtime
-        if 0 <= age_seconds <= SECONDS_24H:
-            flag_text = "RECENT_EXEC: Modified in last 24h"
-            flags.append(flag_text)
-            suspicious_indicators.append({
-                "severity": "SUSPICIOUS",
-                "indicator": "Recently Modified Executable or Script",
-                "details": (
-                    f"File: {full_path} | "
-                    f"Size: {size_human} | "
-                    f"Modified: {modified_str}"
-                ),
-                "timestamp": current_time,
-            })
+    # --- Flag 4: Tampered Authenticode signature (HIGH_RISK) ---------------
+    if sig_tampered:
+        flags.append("SIGNATURE_TAMPERED: Authenticode HashMismatch")
+        highest_severity = _bump_severity(highest_severity, "HIGH_RISK")
+        suspicious_indicators.append({
+            "severity": "HIGH_RISK",
+            "indicator": "Tampered Authenticode Signature (HashMismatch)",
+            "details": (
+                f"File: {full_path} | Status: {sig_status} | "
+                f"Size: {size_human} | Modified: {modified_str}"
+            ),
+            "timestamp": current_time,
+        })
 
-    # --- Flag 4: Known dangerous extension (INFO) --------------------------
-    # This is an informational flag only.  Every executable/script extension
-    # is noted regardless of age or other attributes.
+    # --- Flag 5: Unsigned / unverified masquerading binary (HIGH_RISK) -----
+    # Never allowlist by filename alone: if a binary impersonates a system
+    # executable, a typo-squatted process, or a well-known signed tool (e.g.
+    # tor.exe) without a valid Authenticode signature, flag as HIGH_RISK.
+    is_typosquat = lower_name in TYPOSQUAT_NAMES
+    is_system_masq = lower_name in SYSTEM_MASQUERADE_NAMES
+    is_known_app_masq = (lower_name in KNOWN_SIGNED_APP_NAMES) and sig_explicit_invalid
+
+    if not sig_valid and (is_typosquat or is_system_masq or is_known_app_masq):
+        if is_typosquat:
+            masq_reason = f"Typo-squatting binary name ({file_name})"
+        elif is_system_masq:
+            masq_reason = (
+                f"Windows system binary name in user directory without valid "
+                f"signature ({file_name}, sig={sig_status})"
+            )
+        else:
+            masq_reason = (
+                f"Unsigned/invalid-signature masquerading binary "
+                f"({file_name}, sig={sig_status})"
+            )
+        flags.append(f"UNSIGNED_MASQUERADE: {masq_reason}")
+        highest_severity = _bump_severity(highest_severity, "HIGH_RISK")
+        suspicious_indicators.append({
+            "severity": "HIGH_RISK",
+            "indicator": "Unsigned or Masquerading Binary Detected",
+            "details": (
+                f"File: {full_path} | {masq_reason} | "
+                f"Size: {size_human} | Modified: {modified_str}"
+            ),
+            "timestamp": current_time,
+        })
+
+    # --- Flag 6: Signed vs Unsigned/Unverified Executable Triage -----------
+    # A verified signed executable (valid signature) with NO anomalies above
+    # in standard folders (e.g. Downloads) is INFO only — never SUSPICIOUS or
+    # HIGH_RISK.  Unsigned/invalid-signature executables modified in the last
+    # 24h or located in Temp/Public/Startup are flagged SUSPICIOUS.
+    if extension in RECENT_EXEC_EXTENSIONS or magic_info.get("is_pe", False):
+        if sig_valid:
+            signer_label = sig_info.get("signer", "Verified Publisher")
+            flags.append(f"SIGNED_VALID: Verified signature ({signer_label})")
+            highest_severity = _bump_severity(highest_severity, "INFO")
+        else:
+            if is_recent:
+                flags.append(
+                    f"RECENT_EXEC: Modified in last 24h (sig={sig_status})"
+                )
+                highest_severity = _bump_severity(highest_severity, "SUSPICIOUS")
+                suspicious_indicators.append({
+                    "severity": "SUSPICIOUS",
+                    "indicator": "Recently Modified Unsigned/Unverified Executable or Script",
+                    "details": (
+                        f"File: {full_path} | Signature: {sig_status} | "
+                        f"Size: {size_human} | Modified: {modified_str}"
+                    ),
+                    "timestamp": current_time,
+                })
+
+            if in_suspicious_loc:
+                flags.append(
+                    f"SUSPICIOUS_LOCATION: Executable in Temp/Public/Startup (sig={sig_status})"
+                )
+                highest_severity = _bump_severity(highest_severity, "SUSPICIOUS")
+                suspicious_indicators.append({
+                    "severity": "SUSPICIOUS",
+                    "indicator": "Unsigned/Unverified Executable in Suspicious Location",
+                    "details": (
+                        f"File: {full_path} | Signature: {sig_status} | "
+                        f"Size: {size_human} | Modified: {modified_str}"
+                    ),
+                    "timestamp": current_time,
+                })
+
+            if sig_status in ("NotTrusted", "UnknownError"):
+                flags.append(f"INVALID_SIGNATURE: Authenticode status {sig_status}")
+                highest_severity = _bump_severity(highest_severity, "SUSPICIOUS")
+                suspicious_indicators.append({
+                    "severity": "SUSPICIOUS",
+                    "indicator": "Executable With Invalid/Untrusted Signature",
+                    "details": (
+                        f"File: {full_path} | Signature: {sig_status} | "
+                        f"Size: {size_human} | Modified: {modified_str}"
+                    ),
+                    "timestamp": current_time,
+                })
+            elif sig_status == "NotSigned":
+                flags.append("UNSIGNED_EXEC: No Authenticode signature")
+                highest_severity = _bump_severity(highest_severity, "INFO")
+            elif not sig_valid and not is_recent and not in_suspicious_loc:
+                flags.append(f"UNVERIFIED_EXEC: Signature status {sig_status}")
+                highest_severity = _bump_severity(highest_severity, "INFO")
+
+    # --- Flag 7: Known dangerous extension (INFO) --------------------------
     if extension in DANGEROUS_EXTENSIONS:
         flags.append("EXEC_EXT: Executable/Script file type")
+        highest_severity = _bump_severity(highest_severity, "INFO")
 
     # ---------------------------------------------------------------- result
     return {
@@ -341,6 +814,9 @@ def _process_file(entry,
         "modified": modified_str,
         "accessed": accessed_str,
         "sha256": sha256_digest,
+        "magic_type": magic_info.get("magic_type", "UNKNOWN"),
+        "signature": sig_info,
+        "highest_severity": highest_severity,
         "flags": flags,
     }
 
@@ -416,9 +892,9 @@ def _scan_folder(folder_path: str,
 # Public API
 # ---------------------------------------------------------------------------
 
-def collect_artifacts() -> dict:
+def collect_artifacts(target_folders: list = None) -> dict:
     """Collect file-integrity and threat-indicator metadata from common user
-    folders (Downloads, Desktop, Documents).
+    folders (Downloads, Desktop, Documents) or an explicit *target_folders* list.
 
     Returns a dict with the following top-level keys:
 
@@ -452,10 +928,13 @@ def collect_artifacts() -> dict:
     # ------------------------------------------------------------------
     # Resolve home directory and build target folder absolute paths
     # ------------------------------------------------------------------
-    home: str = _resolve_home()
+    if target_folders is not None:
+        folder_list = list(target_folders)
+    else:
+        home: str = _resolve_home()
+        folder_list = [os.path.join(home, name) for name in TARGET_FOLDER_NAMES]
 
-    for folder_name in TARGET_FOLDER_NAMES:
-        folder_path: str = os.path.join(home, folder_name)
+    for folder_path in folder_list:
         scanned_folder_paths.append(folder_path)
 
         folder_records = _scan_folder(

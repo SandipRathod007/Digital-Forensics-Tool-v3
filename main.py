@@ -163,6 +163,41 @@ def score_to_risk_level(score):
 # ============================================================
 # INCIDENT TIMELINE BUILDER
 # ============================================================
+_HIGH_RISK_FLAG_TOKENS = (
+    "MASQUERADE:",
+    "TIMESTOMPING:",
+    "MAGIC_MISMATCH:",
+    "UNSIGNED_MASQUERADE:",
+    "SIGNATURE_TAMPERED:",
+    "HASH_MISMATCH",
+    "HIGH_RISK",
+)
+_SUSPICIOUS_FLAG_TOKENS = (
+    "RECENT_EXEC:",
+    "SUSPICIOUS_LOCATION:",
+    "INVALID_SIGNATURE:",
+    "SUSPICIOUS",
+)
+_SEV_RANK = {"INFO": 1, "SUSPICIOUS": 2, "HIGH_RISK": 3}
+
+
+def _flagged_file_severity(file_rec):
+    """Determine the highest severity of a flagged file from its flags."""
+    best = "INFO"
+    explicit = str(file_rec.get("highest_severity") or "").upper()
+    if explicit in _SEV_RANK and _SEV_RANK[explicit] > _SEV_RANK[best]:
+        best = explicit
+
+    for flag in file_rec.get("flags", []):
+        flag_upper = str(flag).upper()
+        if any(tok in flag_upper for tok in _HIGH_RISK_FLAG_TOKENS):
+            return "HIGH_RISK"
+        if any(tok in flag_upper for tok in _SUSPICIOUS_FLAG_TOKENS):
+            if _SEV_RANK["SUSPICIOUS"] > _SEV_RANK[best]:
+                best = "SUSPICIOUS"
+    return best
+
+
 def build_incident_timeline(all_modules, boot_time_str=None):
     """Merges chronological events from all modules into a unified timeline."""
     timeline = []
@@ -218,11 +253,12 @@ def build_incident_timeline(all_modules, boot_time_str=None):
             flagged = artifacts.get("flagged_files", [])
             for f in flagged[:20]:
                 if isinstance(f, dict):
+                    file_sev = _flagged_file_severity(f)
                     timeline.append({
                         "timestamp": f.get("modified", now_str),
                         "source": "File System",
-                        "category": "FLAGGED FILE",
-                        "severity": "SUSPICIOUS",
+                        "category": f"FLAGGED FILE [{file_sev}]",
+                        "severity": file_sev,
                         "description": (
                             f"{f.get('file_name', 'unknown')} | "
                             f"{', '.join(f.get('flags', []))}"
@@ -766,8 +802,9 @@ document.addEventListener('DOMContentLoaded', function() {{ switchTab('overview'
 # ============================================================
 # MAIN ORCHESTRATOR
 # ============================================================
-def main():
+def main(output_dir=None):
     base_dir = os.path.dirname(os.path.abspath(__file__))
+    out_dir = output_dir or base_dir
     start_time = time.time()
 
     print("=" * 65)
@@ -838,7 +875,7 @@ def main():
     }
 
     # Write JSON
-    json_path = os.path.join(base_dir, CONFIG["json_output"])
+    json_path = os.path.join(out_dir, CONFIG["json_output"])
     try:
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, default=str)
@@ -846,31 +883,30 @@ def main():
     except Exception as e:
         print(f"[!] JSON write error: {e}")
 
-    # Write HTML (first pass with placeholder hash)
-    html_path = os.path.join(base_dir, CONFIG["html_output"])
+    json_sha256 = sha256_of_file(json_path)
+    report["integrity_hash_placeholder"] = (
+        f"JSON SHA-256: {json_sha256} (Final HTML SHA-256 in {CONFIG['integrity_output']})"
+    )
+
+    # Write final HTML ONCE (never mutate HTML after hashing)
+    html_path = os.path.join(out_dir, CONFIG["html_output"])
     try:
         html_content = generate_html_report(report)
         # Scrub any surrogate characters before writing
         html_content = html_content.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_content)
-    except Exception as e:
-        print(f"[!] HTML write error (pass 1): {e}")
-
-    # Compute real SHA-256 and re-embed
-    html_sha256 = sha256_of_file(html_path)
-    report["integrity_hash_placeholder"] = html_sha256
-    try:
-        html_content = generate_html_report(report)
-        html_content = html_content.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
         print(f"[+] HTML Report     : {html_path}")
     except Exception as e:
-        print(f"[!] HTML write error (pass 2): {e}")
+        print(f"[!] HTML write error: {e}")
+
+    # Compute SHA-256 on the final written HTML file without mutating it afterwards
+    html_sha256 = sha256_of_file(html_path)
+    report["html_sha256"] = html_sha256
+    report["json_sha256"] = json_sha256
 
     # Write integrity chain-of-custody file
-    integrity_path = os.path.join(base_dir, CONFIG["integrity_output"])
+    integrity_path = os.path.join(out_dir, CONFIG["integrity_output"])
     try:
         with open(integrity_path, "w", encoding="utf-8") as f:
             f.write(f"Case ID: {case_id}\n")
@@ -881,6 +917,8 @@ def main():
             f.write(f"Threat Score: {threat_score}/100 ({risk_level})\n")
             f.write(f"Report File: {os.path.basename(html_path)}\n")
             f.write(f"SHA-256: {html_sha256}\n")
+            f.write(f"JSON Report File: {os.path.basename(json_path)}\n")
+            f.write(f"JSON SHA-256: {json_sha256}\n")
             f.write(f"Standard: ISO/IEC 27037 Chain-of-Custody\n")
         print(f"[+] Integrity Seal  : {integrity_path}")
     except Exception as e:

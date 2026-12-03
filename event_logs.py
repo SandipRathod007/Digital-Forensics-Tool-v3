@@ -47,8 +47,31 @@ LEVEL_MAP = {
     "5": "Verbose",
 }
 
-# Known Indicator-of-Compromise process name fragments (case-insensitive)
-IOC_PROCESS_NAMES = ["mimikatz", "psexec", "nc.exe", "meterpreter", "cobalt"]
+# Known Indicator-of-Compromise process name / command fragments (case-insensitive)
+IOC_PROCESS_NAMES = [
+    "mimikatz",
+    "psexec",
+    "nc.exe",
+    "ncat",
+    "meterpreter",
+    "cobalt",
+    "beacon.exe",
+    "encodedcommand",
+]
+
+# Key named EventData fields prioritized in event_data_summary
+PRIORITY_EVENT_DATA_FIELDS = {
+    "NewProcessName",
+    "CommandLine",
+    "ParentProcessName",
+    "TargetUserName",
+    "TargetDomainName",
+    "IpAddress",
+    "ServiceName",
+    "ImagePath",
+    "AccountName",
+    "SubjectUserName",
+}
 
 # XML namespace used by Windows Event Log schema
 EVTNS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -207,15 +230,40 @@ def _extract_event_fields(event_elem: ET.Element, channel: str) -> dict:
         if comp_elem is not None and comp_elem.text:
             computer = comp_elem.text.strip()
 
-    # --- EventData: first 3 <Data> children ---
+    # --- EventData & UserData extraction (preserve key fields, don't drop 4688/4625) ---
+    event_data = {}
     event_data_summary = []
+    priority_items = []
+    other_items = []
+
     evt_data_elem = event_elem.find(_ns("EventData"))
     if evt_data_elem is not None:
         for data_child in evt_data_elem.findall(_ns("Data")):
+            field_name = (data_child.get("Name") or "").strip()
             text_val = (data_child.text or "").strip()
-            event_data_summary.append(text_val)
-            if len(event_data_summary) >= 3:
-                break
+            if field_name:
+                event_data[field_name] = text_val
+            if not text_val or text_val == "-":
+                continue
+            formatted = f"{field_name}={text_val}" if field_name else text_val
+            if field_name in PRIORITY_EVENT_DATA_FIELDS:
+                priority_items.append(formatted)
+            else:
+                other_items.append(formatted)
+
+    # Some events (e.g. Security 1102 Audit Log Cleared) store payload in <UserData>
+    user_data_elem = event_elem.find(_ns("UserData"))
+    if user_data_elem is not None:
+        for sub in user_data_elem.iter():
+            if sub is user_data_elem:
+                continue
+            tag_short = sub.tag.split("}", 1)[-1]
+            text_val = (sub.text or "").strip()
+            if text_val:
+                event_data[tag_short] = text_val
+                other_items.append(f"{tag_short}={text_val}")
+
+    event_data_summary = (priority_items + other_items)[:12]
 
     return {
         "event_id":           event_id,
@@ -225,6 +273,7 @@ def _extract_event_fields(event_elem: ET.Element, channel: str) -> dict:
         "time_created":       time_created,
         "computer":           computer,
         "channel":            channel,
+        "event_data":         event_data,
         "event_data_summary": event_data_summary,
     }
 
@@ -279,7 +328,8 @@ def _query_windows_channel(channel: str) -> dict:
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
             shell=False,
             timeout=12,
         )
@@ -289,24 +339,34 @@ def _query_windows_channel(channel: str) -> dict:
         result["access_note"]   = "wevtutil not found — not a supported Windows environment"
         return result
     except subprocess.TimeoutExpired:
+        result["access_denied"] = True
         result["access_note"] = f"wevtutil query for '{channel}' timed out after 12 s"
         return result
     except OSError as exc:
+        result["access_denied"] = True
         result["access_note"] = f"OS error querying '{channel}': {exc}"
         return result
 
-    # Detect access-denied conditions for the Security channel (or any channel)
-    stderr_lower = proc.stderr.lower() if proc.stderr else ""
+    # Detect access-denied or other query errors accurately per channel
+    stderr_text = (proc.stderr or "").strip()
+    stderr_lower = stderr_text.lower()
     access_denied_signals = [
         "access denied",
         "0x5",
         "5): the access",
         "access is denied",
     ]
-    if proc.returncode != 0 or any(sig in stderr_lower for sig in access_denied_signals):
+    if any(sig in stderr_lower for sig in access_denied_signals):
         result["access_denied"] = True
         result["access_note"] = (
-            "Security Event Log access denied (requires Administrator privilege)"
+            f"{channel} Event Log access denied (requires Administrator privilege)"
+        )
+        return result
+    if proc.returncode != 0:
+        result["access_denied"] = True
+        result["access_note"] = (
+            f"wevtutil error querying '{channel}' (exit {proc.returncode}): "
+            f"{stderr_text or 'no output'}"
         )
         return result
 
@@ -444,9 +504,13 @@ def _hunt_forensic_events(all_events: list) -> tuple:
         # 7045 — New Service Installed
         # ------------------------------------------------------------------
         elif eid == "7045":
-            # First Data element is typically the service name
             data_summary = evt.get("event_data_summary", [])
-            service_name = data_summary[0] if data_summary else "unknown"
+            evt_data = evt.get("event_data", {})
+            service_name = (
+                evt_data.get("ServiceName")
+                or (data_summary[0] if data_summary else "unknown")
+            )
+            image_path = evt_data.get("ImagePath", "")
             hit = {
                 "event_id":           evt.get("event_id"),
                 "time_created":       evt.get("time_created"),
@@ -454,13 +518,14 @@ def _hunt_forensic_events(all_events: list) -> tuple:
                 "event_data_summary": data_summary,
             }
             forensic_hits["new_service_installed_7045"].append(hit)
+            path_note = f" Binary: {image_path}." if image_path else ""
             indicators.append({
                 "severity":  "SUSPICIOUS",
                 "indicator": "New Service Installation Detected",
                 "details":   (
                     f"Service '{service_name}' was installed on "
                     f"'{evt.get('computer', 'unknown')}' at "
-                    f"{evt.get('time_created', 'unknown time')}. "
+                    f"{evt.get('time_created', 'unknown time')}.{path_note} "
                     "Review the service binary path for legitimacy."
                 ),
                 "timestamp": current_ts,
@@ -471,6 +536,7 @@ def _hunt_forensic_events(all_events: list) -> tuple:
         # ------------------------------------------------------------------
         elif eid == "4688":
             data_summary = evt.get("event_data_summary", [])
+            evt_data = evt.get("event_data", {})
             hit = {
                 "event_id":           evt.get("event_id"),
                 "time_created":       evt.get("time_created"),
@@ -479,8 +545,11 @@ def _hunt_forensic_events(all_events: list) -> tuple:
             }
             forensic_hits["process_creation_4688"].append(hit)
 
-            # Check for IoC process name fragments (case-insensitive)
-            combined_data = " ".join(str(d) for d in data_summary).lower()
+            # Check for IoC process name / command line fragments (case-insensitive)
+            all_values = list(data_summary) + [
+                f"{k}={v}" for k, v in evt_data.items() if v
+            ]
+            combined_data = " ".join(str(d) for d in all_values).lower()
             matched_iocs  = [
                 ioc for ioc in IOC_PROCESS_NAMES if ioc.lower() in combined_data
             ]
@@ -559,7 +628,8 @@ def _collect_linux() -> dict:
             ["journalctl", "-n", "25", "--no-pager", "-o", "json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
             shell=False,
             timeout=12,
         )
@@ -582,31 +652,35 @@ def _collect_linux() -> dict:
     except OSError as exc:
         collection_errors.append(f"OS error running journalctl: {exc}")
 
-    # --- Attempt 2: syslog tail (only if journalctl yielded nothing) ---
+    # --- Attempt 2: syslog / auth.log tail (only if journalctl yielded nothing) ---
     if not journal_ok:
-        try:
-            proc = subprocess.run(
-                ["tail", "-n", "50", "/var/log/syslog"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                shell=False,
-                timeout=12,
-            )
-            if proc.returncode == 0:
-                syslog_lines = [
-                    ln for ln in proc.stdout.splitlines() if ln.strip()
-                ]
-            else:
-                collection_errors.append(
-                    "/var/log/syslog read error: " + proc.stderr.strip()
+        for log_path in ("/var/log/syslog", "/var/log/auth.log", "/var/log/messages"):
+            try:
+                proc = subprocess.run(
+                    ["tail", "-n", "50", log_path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    encoding="utf-8",
+                    errors="replace",
+                    shell=False,
+                    timeout=12,
                 )
-        except FileNotFoundError:
-            collection_errors.append("tail command not found")
-        except subprocess.TimeoutExpired:
-            collection_errors.append("syslog tail timed out after 12 s")
-        except OSError as exc:
-            collection_errors.append(f"OS error reading syslog: {exc}")
+                if proc.returncode == 0 and proc.stdout.strip():
+                    syslog_lines = [
+                        ln for ln in proc.stdout.splitlines() if ln.strip()
+                    ]
+                    break
+                else:
+                    collection_errors.append(
+                        f"{log_path} read error: " + (proc.stderr.strip() or "empty")
+                    )
+            except FileNotFoundError:
+                collection_errors.append("tail command not found")
+                break
+            except subprocess.TimeoutExpired:
+                collection_errors.append(f"{log_path} tail timed out after 12 s")
+            except OSError as exc:
+                collection_errors.append(f"OS error reading {log_path}: {exc}")
 
     # Merge collection errors into access_limitations
     access_limitations.extend(collection_errors)

@@ -87,16 +87,26 @@ TYPOSQUAT_NAMES = {
 }
 
 # Path fragments that indicate a process is running from a suspicious location.
+# Checked against normalized lowercase paths (forward slashes).
 SUSPICIOUS_PATH_FRAGMENTS = [
-    "\\temp\\",
-    "\\downloads\\",
-    "\\appdata\\local\\temp\\",
-    "users\\public\\",
-    "\\appdata\\roaming\\",
+    "/temp/",
+    "/tmp/",
+    "/var/tmp/",
+    "/dev/shm/",
+    "/downloads/",
+    "/appdata/local/temp/",
+    "/users/public/",
+    "/appdata/roaming/",
+    "/startup/",
 ]
 
 # File extensions considered executable for path-based heuristics.
-EXECUTABLE_EXTENSIONS = {".exe", ".bat", ".cmd", ".ps1"}
+EXECUTABLE_EXTENSIONS = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".scr"}
+
+# Extensions flagged as suspicious when found inside startup folders.
+STARTUP_SUSPICIOUS_EXTENSIONS = {
+    ".exe", ".bat", ".ps1", ".vbs", ".cmd", ".scr", ".lnk",
+}
 
 # Registry run-key definitions: (hive_short, hive_label, sub_key, source_label)
 REGISTRY_RUN_KEYS = [
@@ -126,7 +136,8 @@ REGISTRY_RUN_KEYS = [
     ),
 ]
 
-# Approximate total RAM assumed for Linux %mem → KB conversion (8 GB).
+# Fallback total RAM assumed for Linux %mem → KB conversion when /proc/meminfo
+# cannot be read (8 GB).
 LINUX_ASSUMED_RAM_KB = 8 * 1024 * 1024  # 8,388,608 KB
 
 
@@ -149,10 +160,43 @@ def _run(cmd_list: list, timeout: int = 12) -> subprocess.CompletedProcess:
         cmd_list,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        universal_newlines=True,
+        encoding="utf-8",
+        errors="replace",
         shell=False,
         timeout=timeout,
     )
+
+
+def _get_linux_total_ram_kb(meminfo_path: str = "/proc/meminfo") -> int:
+    """
+    Read actual ``MemTotal`` (in kB) from ``/proc/meminfo`` on Linux.
+    Falls back to *LINUX_ASSUMED_RAM_KB* if unavailable or unparseable.
+    """
+    try:
+        with open(meminfo_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        if kb > 0:
+                            return kb
+    except (OSError, ValueError):
+        pass
+    return LINUX_ASSUMED_RAM_KB
+
+
+def _get_linux_exe_path(pid: str) -> str:
+    """
+    Resolve the real executable path for *pid* via ``/proc/<pid>/exe``.
+    Returns empty string if inaccessible (e.g. kernel threads or permissions).
+    """
+    if not pid or not str(pid).isdigit():
+        return ""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
 
 
 def _parse_windows_memory(raw: str) -> int:
@@ -167,14 +211,16 @@ def _parse_windows_memory(raw: str) -> int:
         return 0
 
 
-def _parse_linux_mem_percent(raw: str) -> int:
+def _parse_linux_mem_percent(raw: str, total_ram_kb: int = None) -> int:
     """
-    Convert a ``ps`` ``%mem`` value (e.g. ``"1.5"``) to an approximate
-    kilobyte figure based on *LINUX_ASSUMED_RAM_KB*.  Returns 0 on failure.
+    Convert a ``ps`` ``%mem`` value (e.g. ``"1.5"``) to kilobytes using the
+    system's actual total RAM (from ``/proc/meminfo``) or *LINUX_ASSUMED_RAM_KB*.
+    Returns 0 on failure.
     """
     try:
         pct = float(raw.strip())
-        return int((pct / 100.0) * LINUX_ASSUMED_RAM_KB)
+        ram_kb = total_ram_kb if (total_ram_kb and total_ram_kb > 0) else LINUX_ASSUMED_RAM_KB
+        return int((pct / 100.0) * ram_kb)
     except (ValueError, AttributeError):
         return 0
 
@@ -189,17 +235,11 @@ def _file_ext(name: str) -> str:
 # Process collection – Windows
 # ---------------------------------------------------------------------------
 
-def _collect_processes_windows() -> tuple:
+def _collect_processes_windows_tasklist() -> tuple:
     """
-    Run ``tasklist /FO CSV /V`` and parse the CSV output.
-
-    Returns
-    -------
-    processes : list[dict]
-        Each dict contains keys: ``name``, ``pid``, ``memory_kb``,
-        ``status``, ``user``, ``window_title``.
-    limitation : str | None
-        A human-readable error string, or *None* on success.
+    Fallback Windows process collector using ``tasklist /FO CSV /V``.
+    Note: tasklist does not expose real executable paths (left empty rather
+    than guessing from window titles).
     """
     processes = []
     limitation = None
@@ -219,10 +259,6 @@ def _collect_processes_windows() -> tuple:
             f"{result.stderr.strip()}"
         )
 
-    # Parse CSV – tasklist /FO CSV /V produces a header row followed by data.
-    # Field names (English locale):
-    #   "Image Name","PID","Session Name","Session#","Mem Usage",
-    #   "Status","User Name","CPU Time","Window Title"
     try:
         reader = csv.DictReader(io.StringIO(result.stdout))
         for row in reader:
@@ -237,17 +273,138 @@ def _collect_processes_windows() -> tuple:
                 continue
 
             processes.append({
-                "name"         : name,
-                "pid"          : pid,
-                "memory_kb"    : _parse_windows_memory(mem_raw),
-                "status"       : status,
-                "user"         : user,
-                "window_title" : window_title,
+                "name"           : name,
+                "pid"            : pid,
+                "memory_kb"      : _parse_windows_memory(mem_raw),
+                "status"         : status,
+                "user"           : user,
+                "executable_path": "",
+                "command_line"   : "",
+                "window_title"   : window_title,
             })
     except Exception as exc:
         limitation = f"CSV parse error from tasklist output: {exc}"
 
     return processes, limitation
+
+
+def _collect_processes_windows_cim() -> tuple:
+    """
+    Collect running processes on Windows using PowerShell
+    ``Get-CimInstance Win32_Process`` to obtain real ``ExecutablePath`` and
+    ``CommandLine`` values.
+    """
+    processes = []
+    ps_cmd = (
+        "@(Get-CimInstance Win32_Process | "
+        "Select-Object ProcessId, Name, ExecutablePath, CommandLine, WorkingSetSize) "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        result = _run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-Command", ps_cmd,
+            ],
+            timeout=12,
+        )
+    except FileNotFoundError:
+        return processes, "powershell.exe not found on this system."
+    except subprocess.TimeoutExpired:
+        return processes, "PowerShell Get-CimInstance Win32_Process timed out after 12 seconds."
+    except Exception as exc:
+        return processes, f"PowerShell Win32_Process error: {exc}"
+
+    raw_out = (result.stdout or "").strip()
+    if result.returncode != 0 or not raw_out:
+        err = (result.stderr or "").strip()
+        return processes, f"PowerShell Win32_Process failed ({result.returncode}): {err}"
+
+    try:
+        data = json.loads(raw_out)
+    except ValueError as exc:
+        return processes, f"JSON parse error from Win32_Process output: {exc}"
+
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return processes, "Unexpected Win32_Process JSON structure."
+
+    for proc in data:
+        if not isinstance(proc, dict):
+            continue
+        name = str(proc.get("Name") or "").strip()
+        if not name:
+            continue
+        pid = str(proc.get("ProcessId") or "").strip()
+        exe_path = str(proc.get("ExecutablePath") or "").strip()
+        cmd_line = str(proc.get("CommandLine") or "").strip()
+        try:
+            ws_bytes = int(proc.get("WorkingSetSize") or 0)
+            mem_kb = ws_bytes // 1024
+        except (ValueError, TypeError):
+            mem_kb = 0
+
+        processes.append({
+            "name"           : name,
+            "pid"            : pid,
+            "memory_kb"      : mem_kb,
+            "status"         : "Running",
+            "user"           : "",
+            "executable_path": exe_path,
+            "command_line"   : cmd_line,
+            "window_title"   : "",
+        })
+
+    return processes, None
+
+
+def _collect_processes_windows() -> tuple:
+    """
+    Collect Windows processes via PowerShell ``Get-CimInstance Win32_Process``
+    (for real ``ExecutablePath``), enriched with user/status metadata from
+    ``tasklist /FO CSV /V`` when available, or falling back to ``tasklist``
+    alone if PowerShell CIM fails.
+
+    Returns
+    -------
+    processes : list[dict]
+        Each dict contains keys: ``name``, ``pid``, ``memory_kb``,
+        ``status``, ``user``, ``executable_path``, ``command_line``.
+    limitation : str | None
+        A human-readable error string, or *None* on success.
+    """
+    cim_procs, cim_err = _collect_processes_windows_cim()
+    if cim_procs and not cim_err:
+        # Best-effort enrichment for user & status from tasklist without failing CIM
+        tl_procs, _tl_err = _collect_processes_windows_tasklist()
+        if tl_procs:
+            tl_by_pid = {p["pid"]: p for p in tl_procs if p.get("pid")}
+            for proc in cim_procs:
+                match = tl_by_pid.get(proc["pid"])
+                if match:
+                    if match.get("user"):
+                        proc["user"] = match["user"]
+                    if match.get("status"):
+                        proc["status"] = match["status"]
+                    if not proc["memory_kb"] and match.get("memory_kb"):
+                        proc["memory_kb"] = match["memory_kb"]
+        return cim_procs, None
+
+    # Fallback to tasklist when PowerShell CIM is unavailable or failed
+    tl_procs, tl_err = _collect_processes_windows_tasklist()
+    if tl_procs:
+        note = (
+            f"Win32_Process via PowerShell unavailable ({cim_err}); "
+            "fell back to tasklist (executable paths unavailable)."
+        )
+        return tl_procs, note
+
+    combined_err = "; ".join(e for e in (cim_err, tl_err) if e)
+    return [], combined_err or "Failed to collect Windows processes."
 
 
 # ---------------------------------------------------------------------------
@@ -256,17 +413,20 @@ def _collect_processes_windows() -> tuple:
 
 def _collect_processes_linux() -> tuple:
     """
-    Run ``ps -eo pid,comm,user,%mem,stat`` and parse the output.
+    Run ``ps -eo pid,comm,user,%mem,stat`` and enrich each process with its
+    real executable path from ``/proc/<pid>/exe`` and memory scaled by actual
+    ``MemTotal`` from ``/proc/meminfo``.
 
     Returns
     -------
     processes : list[dict]
         Each dict contains keys: ``name``, ``pid``, ``memory_kb``,
-        ``status``, ``user``, ``window_title`` (always empty on Linux).
+        ``status``, ``user``, ``executable_path``.
     limitation : str | None
     """
     processes = []
     limitation = None
+    total_ram_kb = _get_linux_total_ram_kb()
 
     try:
         result = _run(["ps", "-eo", "pid,comm,user,%mem,stat"], timeout=12)
@@ -296,12 +456,12 @@ def _collect_processes_linux() -> tuple:
         stat    = parts[4].strip() if len(parts) > 4 else ""
 
         processes.append({
-            "name"         : name,
-            "pid"          : pid,
-            "memory_kb"    : _parse_linux_mem_percent(mem_pct),
-            "status"       : stat,
-            "user"         : user,
-            "window_title" : "",
+            "name"           : name,
+            "pid"            : pid,
+            "memory_kb"      : _parse_linux_mem_percent(mem_pct, total_ram_kb),
+            "status"         : stat,
+            "user"           : user,
+            "executable_path": _get_linux_exe_path(pid),
         })
 
     return processes, limitation
@@ -357,12 +517,13 @@ def _group_and_rank(processes: list) -> tuple:
     top25 = []
     for rank, proc in enumerate(remaining_sorted[:25], start=1):
         top25.append({
-            "rank"      : rank,
-            "name"      : proc["name"],
-            "pid"       : proc["pid"],
-            "memory_kb" : proc["memory_kb"],
-            "user"      : proc["user"],
-            "status"    : proc["status"],
+            "rank"           : rank,
+            "name"           : proc["name"],
+            "pid"            : proc["pid"],
+            "memory_kb"      : proc["memory_kb"],
+            "user"           : proc["user"],
+            "status"         : proc["status"],
+            "executable_path": proc.get("executable_path", ""),
         })
 
     return grouped, top25
@@ -438,8 +599,9 @@ def _collect_registry_run_keys() -> tuple:
 
 def _collect_startup_folder_windows() -> tuple:
     """
-    Enumerate the current-user Windows startup folder located at:
-    ``%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup``
+    Enumerate both the current-user and All-Users Windows startup folders:
+    ``%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup`` and
+    ``%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup``.
 
     Returns
     -------
@@ -448,39 +610,51 @@ def _collect_startup_folder_windows() -> tuple:
     limitation : str | None
     """
     items = []
+    limitations = []
 
-    startup_dir = os.path.expandvars(
+    user_startup = os.path.expandvars(
         r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
     )
+    common_startup = os.path.expandvars(
+        r"%ProgramData%\Microsoft\Windows\Start Menu\Programs\Startup"
+    )
 
-    if not os.path.isdir(startup_dir):
-        return items, f"Startup folder not found: {startup_dir}"
+    candidate_dirs = [(user_startup, True), (common_startup, False)]
 
-    try:
-        for entry_name in os.listdir(startup_dir):
-            full_path = os.path.join(startup_dir, entry_name)
-            try:
-                stat_info   = os.stat(full_path)
-                size_bytes  = stat_info.st_size
-                mod_time    = datetime.fromtimestamp(stat_info.st_mtime).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                )
-            except OSError:
-                size_bytes = 0
-                mod_time   = "unknown"
+    for startup_dir, required in candidate_dirs:
+        if not os.path.isdir(startup_dir):
+            if required:
+                limitations.append(f"Startup folder not found: {startup_dir}")
+            continue
 
-            items.append({
-                "name"         : entry_name,
-                "path"         : full_path,
-                "size_bytes"   : size_bytes,
-                "modified_time": mod_time,
-            })
-    except PermissionError:
-        return items, f"Permission denied listing startup folder: {startup_dir}"
-    except OSError as exc:
-        return items, f"Error listing startup folder: {exc}"
+        try:
+            for entry_name in os.listdir(startup_dir):
+                full_path = os.path.join(startup_dir, entry_name)
+                if not os.path.isfile(full_path):
+                    continue
+                try:
+                    stat_info   = os.stat(full_path)
+                    size_bytes  = stat_info.st_size
+                    mod_time    = datetime.fromtimestamp(stat_info.st_mtime).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                except OSError:
+                    size_bytes = 0
+                    mod_time   = "unknown"
 
-    return items, None
+                items.append({
+                    "name"         : entry_name,
+                    "path"         : full_path,
+                    "size_bytes"   : size_bytes,
+                    "modified_time": mod_time,
+                })
+        except PermissionError:
+            limitations.append(f"Permission denied listing startup folder: {startup_dir}")
+        except OSError as exc:
+            limitations.append(f"Error listing startup folder {startup_dir}: {exc}")
+
+    limitation = "; ".join(limitations) if limitations else None
+    return items, limitation
 
 
 def _collect_startup_folder_linux() -> tuple:
@@ -596,28 +770,25 @@ def _build_suspicious_indicators(
 
     # ------------------------------------------------------------------
     # 3. Suspicious executable paths  →  SUSPICIOUS
-    #
-    #    tasklist /FO CSV /V does not expose the full ImagePath directly.
-    #    The "Window Title" column is used as a best-effort path hint;
-    #    some processes populate it with their working directory or path.
-    #    A production environment with WMI access would query Win32_Process
-    #    for ExecutablePath, but we stay stdlib-only here.
+    #    Uses real resolved executable paths (/proc/<pid>/exe on Linux or
+    #    Win32_Process ExecutablePath on Windows).  Never guesses from
+    #    window titles.
     # ------------------------------------------------------------------
     for proc in all_processes:
-        path_hint = proc.get("window_title", "").lower()
-        name_ext  = _file_ext(proc["name"])
-        if name_ext not in EXECUTABLE_EXTENSIONS:
+        exec_path = (proc.get("executable_path") or "").strip()
+        if not exec_path:
             continue
+        norm_path = exec_path.replace("\\", "/").lower()
         for fragment in SUSPICIOUS_PATH_FRAGMENTS:
-            if fragment in path_hint:
+            if fragment in norm_path:
                 indicators.append({
                     "severity" : "SUSPICIOUS",
                     "indicator": f"Process running from suspicious path: {proc['name']}",
                     "details"  : (
-                        f"Process '{proc['name']}' (PID: {proc['pid']}) appears to "
-                        f"execute from a suspicious location containing "
-                        f"'{fragment.strip(chr(92))}'. "
-                        f"Path hint (Window Title): '{proc.get('window_title', 'N/A')}'"
+                        f"Process '{proc['name']}' (PID: {proc['pid']}) is "
+                        f"executing from a suspicious location matching "
+                        f"'{fragment.strip('/')}'. "
+                        f"Executable Path: '{exec_path}'"
                     ),
                     "timestamp": ts,
                 })
@@ -638,15 +809,15 @@ def _build_suspicious_indicators(
         })
 
     # ------------------------------------------------------------------
-    # 5. Executable startup folder items  →  SUSPICIOUS
+    # 5. Executable / script / shortcut startup folder items → SUSPICIOUS
     # ------------------------------------------------------------------
     for item in startup_items:
-        if _file_ext(item["name"]) in {".exe", ".bat"}:
+        if _file_ext(item["name"]) in STARTUP_SUSPICIOUS_EXTENSIONS:
             indicators.append({
                 "severity" : "SUSPICIOUS",
-                "indicator": f"Executable file in startup folder: {item['name']}",
+                "indicator": f"Executable/script item in startup folder: {item['name']}",
                 "details"  : (
-                    f"An executable item '{item['name']}' was found in the system/user "
+                    f"A startup item '{item['name']}' was found in the system/user "
                     f"startup folder at '{item['path']}'. "
                     f"Size: {item['size_bytes']} bytes. "
                     f"Modified: {item['modified_time']}."
